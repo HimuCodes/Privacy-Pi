@@ -1,0 +1,109 @@
+{
+  "modes": {
+    "standard": {
+      "name": "Standard",
+      "description": "Ad blocking + private DNS. Fast, minimal latency. Best for everyday use.",
+      "icon": "shield",
+      "color": "#22c55e",
+      "services": {
+        "pihole":    { "enabled": true,  "required": true },
+        "unbound":   { "enabled": true,  "required": true },
+        "wireguard": { "enabled": false, "required": false },
+        "tor":       { "enabled": false, "required": false },
+        "privoxy":   { "enabled": false, "required": false }
+      },
+      "dns": {
+        "upstream": "unbound",
+        "dnssec": true,
+        "dot": false
+      },
+      "pihole_lists": ["standard"],
+      "routing": "direct",
+      "estimated_ram_mb": 350,
+      "latency_impact": "none"
+    },
+    "enhanced": {
+      "name": "Enhanced",
+      "description": "Standard + HTTP header scrubbing + VPN. Blocks trackers and strips fingerprinting headers.",
+      "icon": "shield-check",
+      "color": "#3b82f6",
+      "services": {
+        "pihole":    { "enabled": true,  "required": true },
+        "unbound":   { "enabled": true,  "required": true },
+        "wireguard": { "enabled": true,  "required": false },
+        "tor":       { "enabled": false, "required": false },
+        "privoxy":   { "enabled": true,  "required": true }
+      },
+      "dns": {
+        "upstream": "unbound",
+        "dnssec": true,
+        "dot": false
+      },
+      "privoxy": {
+        "tor_forwarding": false,
+        "strip_headers": true,
+        "session_cookies_only": true
+      },
+      "pihole_lists": ["standard", "enhanced"],
+      "routing": "direct",
+      "estimated_ram_mb": 550,
+      "latency_impact": "low"
+    },
+    "maximum": {
+      "name": "Maximum",
+      "description": "Enhanced + Tor for DNS + VPN for all traffic. Strong anonymity with reasonable speed.",
+      "icon": "shield-alert",
+      "color": "#f59e0b",
+      "services": {
+        "pihole":    { "enabled": true,  "required": true },
+        "unbound":   { "enabled": true,  "required": true },
+        "wireguard": { "enabled": true,  "required": true },
+        "tor":       { "enabled": true,  "required": true },
+        "privoxy":   { "enabled": true,  "required": true }
+      },
+      "dns": {
+        "upstream": "tor-dns",
+        "dnssec": true,
+        "dot": false
+      },
+      "privoxy": {
+        "tor_forwarding": false,
+        "strip_headers": true,
+        "session_cookies_only": true
+      },
+      "pihole_lists": ["standard", "enhanced", "maximum"],
+      "routing": "vpn",
+      "estimated_ram_mb": 800,
+      "latency_impact": "moderate"
+    },
+    "paranoid": {
+      "name": "Paranoid",
+      "description": "ALL traffic routed through Tor via Privoxy. Maximum anonymity. Expect significant speed reduction.",
+      "icon": "shield-x",
+      "color": "#ef4444",
+      "services": {
+        "pihole":    { "enabled": true,  "required": true },
+        "unbound":   { "enabled": true,  "required": true },
+        "wireguard": { "enabled": true,  "required": true },
+        "tor":       { "enabled": true,  "required": true },
+        "privoxy":   { "enabled": true,  "required": true }
+      },
+      "dns": {
+        "upstream": "tor-dns",
+        "dnssec": true,
+        "dot": false
+      },
+      "privoxy": {
+        "tor_forwarding": true,
+        "strip_headers": true,
+        "session_cookies_only": true
+      },
+      "pihole_lists": ["standard", "enhanced", "maximum"],
+      "routing": "tor",
+      "estimated_ram_mb": 800,
+      "latency_impact": "high",
+      "warning": "All traffic routed through Tor. Expect 2-10x slower speeds. Some sites may block Tor exit nodes."
+    }
+  },
+  "default_mode": "standard"
+}

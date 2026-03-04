@@ -1,0 +1,35 @@
+# Pi-hole Ad Lists for Privacy Pi
+# Organized by privacy level (all levels include lists above them)
+#
+# ── STANDARD: Core ad blocking ───────────────────────────────
+# Steven Black's unified hosts (ads + malware)
+https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
+# Pi-hole default lists
+https://raw.githubusercontent.com/pi-hole/pi-hole/master/adlists.default
+# AdGuard DNS filter
+https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
+#
+# ── ENHANCED: + tracking & telemetry ────────────────────────
+# EasyPrivacy (tracking)
+https://v.firebog.net/hosts/Easyprivacy.txt
+# Prigent Ads
+https://v.firebog.net/hosts/AdguardDNS.txt
+# Windows telemetry
+https://raw.githubusercontent.com/crazy-max/WindowsSpyBlocker/master/data/hosts/spy.txt
+# Android tracking
+https://raw.githubusercontent.com/nickspaargaren/no-google/master/pihole-google.txt
+# Smart TV tracking
+https://raw.githubusercontent.com/Perflyst/PiHoleBlocklist/master/SmartTV.txt
+# AMP hosts (Google AMP tracking)
+https://raw.githubusercontent.com/nickspaargaren/no-google/master/pihole-google.txt
+#
+# ── MAXIMUM / PARANOID: + aggressive blocking ───────────────
+# Energized Ultimate
+https://block.energized.pro/ultimate/formats/hosts.txt
+# OISD full
+https://big.oisd.nl/
+# NoTrack malware blocklist
+https://gitlab.com/quidsup/notrack-blocklists/raw/master/notrack-malware.txt
+# Firebog ticked lists (curated, safe to use)
+https://v.firebog.net/hosts/Prigent-Malware.txt
+https://v.firebog.net/hosts/Prigent-Crypto.txt

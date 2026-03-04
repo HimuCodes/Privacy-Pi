@@ -1,0 +1,233 @@
+# ──────────────────────────────────────────────────────────────
+# Privacy Pi — Docker Compose
+# Microservice architecture optimized for Raspberry Pi 5 (2GB)
+# ──────────────────────────────────────────────────────────────
+
+networks:
+  privacy-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+
+services:
+  # ── Pi-hole: DNS sinkhole & ad blocker ─────────────────────
+  pihole:
+    image: pihole/pihole:latest
+    container_name: privacy-pi-pihole
+    hostname: pihole
+    restart: unless-stopped
+    ports:
+      - "${DNS_PORT:-53}:53/tcp"
+      - "${DNS_PORT:-53}:53/udp"
+      - "${DHCP_PORT:-67}:67/udp"
+      - "${PIHOLE_WEB_PORT:-8080}:80/tcp"
+    environment:
+      TZ: "${TZ:-UTC}"
+      WEBPASSWORD: "${PIHOLE_PASSWORD:-changeme}"
+      # Point Pi-hole upstream DNS to Unbound
+      PIHOLE_DNS_: "172.20.0.3#5335"
+      DNSMASQ_LISTENING: all
+      FTLCONF_LOCAL_IPV4: "0.0.0.0"
+    volumes:
+      - pihole_data:/etc/pihole
+      - dnsmasq_data:/etc/dnsmasq.d
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.2
+    mem_limit: ${MEM_PIHOLE:-256m}
+    healthcheck:
+      test: [ "CMD", "dig", "+short", "+time=2", "@127.0.0.1", "pi.hole" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ── Unbound: recursive DNS resolver ────────────────────────
+  unbound:
+    image: mvance/unbound:latest
+    container_name: privacy-pi-unbound
+    hostname: unbound
+    restart: unless-stopped
+    volumes:
+      # Default active config
+      - ./configs/unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf
+      # Alternative configs for DNS mode switching (api copies one of these → active)
+      - ./configs/unbound/unbound.conf:/opt/unbound/etc/unbound/custom/unbound.conf:ro
+      - ./configs/unbound/unbound-dot.conf:/opt/unbound/etc/unbound/custom/unbound-dot.conf:ro
+      - ./configs/unbound/unbound-doh.conf:/opt/unbound/etc/unbound/custom/unbound-doh.conf:ro
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.3
+    mem_limit: ${MEM_UNBOUND:-96m}
+    healthcheck:
+      test: [ "CMD", "drill", "@127.0.0.1", "-p", "5335", "cloudflare.com" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # ── cloudflared: DNS-over-HTTPS proxy ──────────────────────
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: privacy-pi-cloudflared
+    hostname: cloudflared
+    restart: unless-stopped
+    command: proxy-dns --port 5053 --address 0.0.0.0 --upstream https://dns.quad9.net/dns-query --upstream https://cloudflare-dns.com/dns-query
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.11
+    mem_limit: ${MEM_CLOUDFLARED:-48m}
+    healthcheck:
+      test: [ "CMD", "nslookup", "-port=5053", "cloudflare.com", "127.0.0.1" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    profiles:
+      - doh
+
+  # ── WireGuard: VPN server ──────────────────────────────────
+  wireguard:
+    image: linuxserver/wireguard:latest
+    container_name: privacy-pi-wireguard
+    hostname: wireguard
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    ports:
+      - "${WIREGUARD_PORT:-51820}:51820/udp"
+    environment:
+      PUID: 1000
+      PGID: 1000
+      TZ: "${TZ:-UTC}"
+      SERVERURL: auto
+      SERVERPORT: "${WIREGUARD_PORT:-51820}"
+      PEERS: "${WG_PEERS:-3}"
+      PEERDNS: "172.20.0.2"
+      INTERNAL_SUBNET: "${WG_INTERNAL_SUBNET:-10.13.13.0/24}"
+      ALLOWEDIPS: "${WG_ALLOWED_IPS:-0.0.0.0/0}"
+    volumes:
+      - wireguard_data:/config
+      - /lib/modules:/lib/modules:ro
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.4
+    mem_limit: ${MEM_WIREGUARD:-128m}
+    healthcheck:
+      test: [ "CMD", "wg", "show" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    profiles:
+      - enhanced
+      - maximum
+      - paranoid
+      - vpn
+
+  # ── Tor: anonymity network ─────────────────────────────────
+  tor:
+    build:
+      context: ./configs/tor
+      dockerfile: Dockerfile
+    container_name: privacy-pi-tor
+    hostname: tor
+    restart: unless-stopped
+    volumes:
+      - ./configs/tor/torrc:/etc/tor/torrc:ro
+      - tor_data:/var/lib/tor
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.5
+    mem_limit: ${MEM_TOR:-128m}
+    healthcheck:
+      test: [ "CMD", "curl", "--socks5", "127.0.0.1:9050", "--max-time", "10", "https://check.torproject.org/api/ip" ]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 60s
+    profiles:
+      - maximum
+      - paranoid
+      - tor
+
+  # ── Privoxy: HTTP privacy proxy ────────────────────────────
+  privoxy:
+    build:
+      context: ./configs/privoxy
+      dockerfile: Dockerfile
+    container_name: privacy-pi-privoxy
+    hostname: privoxy
+    restart: unless-stopped
+    ports:
+      - "${PRIVOXY_PORT:-8118}:8118"
+    volumes:
+      - ./configs/privoxy/config:/etc/privoxy/config:ro
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.6
+    mem_limit: ${MEM_PRIVOXY:-64m}
+    depends_on:
+      - tor
+    healthcheck:
+      test: [ "CMD", "curl", "-x", "http://127.0.0.1:8118", "--max-time", "5", "http://p.p/" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    profiles:
+      - enhanced
+      - maximum
+      - paranoid
+      - proxy
+
+  # ── API: Dashboard backend ─────────────────────────────────
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: privacy-pi-api
+    hostname: api
+    restart: unless-stopped
+    ports:
+      - "${DASHBOARD_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      TZ: "${TZ:-UTC}"
+      PRIVACY_MODE: "${PRIVACY_MODE:-standard}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./configs/privacy-modes.json:/app/configs/privacy-modes.json:ro
+      - ./.env:/app/.env
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.10
+    mem_limit: ${MEM_API:-128m}
+    depends_on:
+      - pihole
+      - unbound
+
+  # ── Watchtower: Automatic container updates ───────────────
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: privacy-pi-watchtower
+    hostname: watchtower
+    restart: unless-stopped
+    environment:
+      TZ: "${TZ:-UTC}"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_INCLUDE_STOPPED: "true"
+      WATCHTOWER_POLL_INTERVAL: 86400 # Check once a day
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    mem_limit: ${MEM_WATCHTOWER:-64m}
+
+volumes:
+  pihole_data:
+  dnsmasq_data:
+  wireguard_data:
+  tor_data:

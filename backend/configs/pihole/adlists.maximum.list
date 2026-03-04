@@ -1,0 +1,11 @@
+# Pi-hole Maximum/Paranoid Ad Lists (adds to Enhanced)
+# Aggressive blocking — may cause some breakage
+# ─────────────────────────────────────────────
+# OISD full (comprehensive)
+https://big.oisd.nl/
+# NoTrack malware blocklist
+https://gitlab.com/quidsup/notrack-blocklists/raw/master/notrack-malware.txt
+# Prigent malware
+https://v.firebog.net/hosts/Prigent-Malware.txt
+# Prigent crypto-mining
+https://v.firebog.net/hosts/Prigent-Crypto.txt

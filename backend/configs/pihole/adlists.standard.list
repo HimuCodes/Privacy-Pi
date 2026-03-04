@@ -1,0 +1,9 @@
+# Pi-hole Standard Ad Lists
+# Core ad blocking — minimal false positives
+# ─────────────────────────────────────────────
+# Steven Black's unified hosts (ads + malware)
+https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
+# Pi-hole default lists
+https://raw.githubusercontent.com/pi-hole/pi-hole/master/adlists.default
+# AdGuard DNS filter
+https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt

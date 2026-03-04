@@ -1,0 +1,42 @@
+# Tor configuration for Privacy Pi
+# Optimized for Raspberry Pi 5 (2 GB RAM)
+
+# SOCKS proxy for applications
+SocksPort 0.0.0.0:9050
+
+# DNS resolution over Tor
+DNSPort 0.0.0.0:5353
+
+# Allow connections from Docker network
+SocksPolicy accept 172.20.0.0/24
+SocksPolicy accept 10.0.0.0/8
+SocksPolicy accept 127.0.0.0/8
+SocksPolicy reject *
+
+# Data directory
+DataDirectory /var/lib/tor
+
+# Logging (minimal)
+Log notice file /var/log/tor/notices.log
+
+# Performance tuning for low-memory
+AvoidDiskWrites 1
+DisableDebuggerAttachment 1
+
+# Circuit settings
+CircuitBuildTimeout 30
+LearnCircuitBuildTimeout 1
+NumEntryGuards 2
+
+# Bandwidth limits (sensible for home use on Pi)
+# Adjust based on your internet speed
+RelayBandwidthRate 500 KBytes
+RelayBandwidthBurst 1000 KBytes
+
+# Don't run as a relay or exit node
+ExitRelay 0
+BridgeRelay 0
+
+# Use fewer connections to save memory
+MaxCircuitDirtiness 600
+NewCircuitPeriod 30
