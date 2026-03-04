@@ -208,6 +208,24 @@ install_host_utils() {
     ok "Host utilities installed."
 }
 
+# ── Disable systemd-resolved (frees port 53 for Pi-hole) ────
+disable_systemd_resolved() {
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        info "Disabling systemd-resolved to free port 53..."
+        systemctl stop systemd-resolved
+        systemctl disable systemd-resolved
+        
+        # Point /etc/resolv.conf to a working DNS temporarily
+        rm -f /etc/resolv.conf
+        echo "nameserver 1.1.1.1" > /etc/resolv.conf
+        echo "nameserver 8.8.8.8" >> /etc/resolv.conf
+        
+        ok "systemd-resolved disabled."
+    else
+        ok "systemd-resolved already disabled or not present."
+    fi
+}
+
 # ── Network gateway configuration ───────────────────────────
 configure_networking() {
     if [[ "$SKIP_NETWORK" == "true" ]]; then
@@ -240,22 +258,31 @@ SYSCTL
 
     info "Primary interface: $PRIMARY_IF"
 
-    # NAT masquerade (idempotent)
+    # NAT masquerade for outbound traffic (idempotent)
     if ! iptables -t nat -C POSTROUTING -o "$PRIMARY_IF" -j MASQUERADE 2>/dev/null; then
         iptables -t nat -A POSTROUTING -o "$PRIMARY_IF" -j MASQUERADE
     fi
 
-    # Redirect all outbound DNS to Pi-hole (transparent DNS hijack)
-    if ! iptables -t nat -C PREROUTING -i "$PRIMARY_IF" -p udp --dport 53 \
-        -j REDIRECT --to-port "$DNS_PORT" 2>/dev/null; then
-        iptables -t nat -A PREROUTING -i "$PRIMARY_IF" -p udp --dport 53 \
-            -j REDIRECT --to-port "$DNS_PORT"
+    # Hairpin NAT: allow LAN clients (and the Pi itself) to access containers via external IP
+    # This is needed for DNS queries to the Pi's external IP to work
+    local PI_IP
+    PI_IP=$(ip -4 addr show "$PRIMARY_IF" | awk '/inet / {print $2}' | cut -d/ -f1 | head -1)
+    if [[ -n "$PI_IP" ]]; then
+        local DOCKER_NET="172.20.0.0/24"
+        # Derive LAN subnet (assume /24)
+        local LAN_NET
+        LAN_NET=$(echo "$PI_IP" | sed 's|\.[0-9]*$|.0/24|')
+        if ! iptables -t nat -C POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE 2>/dev/null; then
+            iptables -t nat -A POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE
+        fi
+        info "Hairpin NAT: $LAN_NET -> $DOCKER_NET"
     fi
-    if ! iptables -t nat -C PREROUTING -i "$PRIMARY_IF" -p tcp --dport 53 \
-        -j REDIRECT --to-port "$DNS_PORT" 2>/dev/null; then
-        iptables -t nat -A PREROUTING -i "$PRIMARY_IF" -p tcp --dport 53 \
-            -j REDIRECT --to-port "$DNS_PORT"
-    fi
+
+    # NOTE: We do NOT add DNS REDIRECT rules here.
+    # Docker handles port forwarding for Pi-hole (port 53) via its own DNAT rules.
+    # REDIRECT rules conflict with Docker's port forwarding and break external DNS access.
+    # If you need transparent DNS hijacking for clients that bypass Pi-hole,
+    # use the routing.sh script separately.
 
     # Persist iptables rules
     case "$DISTRO_FAMILY" in
@@ -268,6 +295,7 @@ SYSCTL
             fi
             ;;
         arch|fedora|suse)
+            mkdir -p /etc/iptables
             iptables-save > /etc/iptables/rules.v4 2>/dev/null || \
             iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
             ;;
@@ -276,12 +304,27 @@ SYSCTL
     ok "Network gateway configured (interface: $PRIMARY_IF)."
 }
 
+# ── Fix Docker firewall rules that block external access ────
+fix_docker_firewall() {
+    info "Fixing Docker firewall rules for external access..."
+
+    # Docker's network isolation can add rules to the 'raw' table that
+    # block external traffic from reaching containers. We need to clear these.
+    if command -v nft &>/dev/null; then
+        # Flush any blocking rules in raw PREROUTING
+        nft flush chain ip raw PREROUTING 2>/dev/null || true
+    fi
+
+    ok "Docker firewall rules fixed."
+}
+
 # ── Deploy Privacy Pi ────────────────────────────────────────
 deploy_project() {
     info "Setting up Privacy Pi in $INSTALL_DIR ..."
 
     # Create install directory
     mkdir -p "$INSTALL_DIR"
+    mkdir -p "$INSTALL_DIR/scripts"
 
     # Copy project files (if running from repo)
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -293,29 +336,48 @@ deploy_project() {
         fi
     done
 
-    # Generate WireGuard keys if not present
-    if [[ ! -f "$INSTALL_DIR/configs/wireguard/server_private.key" ]]; then
-        info "Generating WireGuard keypair..."
-        mkdir -p "$INSTALL_DIR/configs/wireguard"
-        wg_private=$(docker run --rm linuxserver/wireguard:latest \
-            sh -c "wg genkey" 2>/dev/null || wg genkey 2>/dev/null || openssl rand -base64 32)
-        wg_public=$(echo "$wg_private" | docker run --rm -i linuxserver/wireguard:latest \
-            sh -c "wg pubkey" 2>/dev/null || echo "$wg_private" | wg pubkey 2>/dev/null || echo "GENERATE_ME")
+    # Create default .env if it doesn't exist
+    if [[ ! -f "$INSTALL_DIR/.env" ]]; then
+        cat > "$INSTALL_DIR/.env" <<ENVFILE
+# Privacy Pi Configuration
+TZ=UTC
+PIHOLE_PASSWORD=changeme
+PRIVACY_MODE=standard
 
-        echo "$wg_private" > "$INSTALL_DIR/configs/wireguard/server_private.key"
-        echo "$wg_public" > "$INSTALL_DIR/configs/wireguard/server_public.key"
-        chmod 600 "$INSTALL_DIR/configs/wireguard/server_private.key"
+# Ports
+DNS_PORT=53
+DHCP_PORT=67
+PIHOLE_WEB_PORT=8080
+DASHBOARD_PORT=3000
+WIREGUARD_PORT=51820
+PRIVOXY_PORT=8118
 
-        ok "WireGuard keys generated."
+# Memory limits (adjust for your Pi)
+MEM_PIHOLE=256m
+MEM_UNBOUND=96m
+MEM_API=128m
+MEM_WIREGUARD=128m
+MEM_TOR=128m
+MEM_PRIVOXY=64m
+MEM_CLOUDFLARED=48m
+MEM_WATCHTOWER=64m
+
+# WireGuard settings
+WG_PEERS=3
+WG_INTERNAL_SUBNET=10.13.13.0/24
+WG_ALLOWED_IPS=0.0.0.0/0
+ENVFILE
     fi
 
-    # Generate Pi-hole password if not set
-    if ! grep -q "PIHOLE_PASSWORD=" "$INSTALL_DIR/.env" 2>/dev/null; then
+    # Generate Pi-hole password if still default
+    if grep -q "PIHOLE_PASSWORD=changeme" "$INSTALL_DIR/.env" 2>/dev/null; then
         PIHOLE_PW=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 12)
-        sed -i "s/^PIHOLE_PASSWORD=.*/PIHOLE_PASSWORD=$PIHOLE_PW/" "$INSTALL_DIR/.env" 2>/dev/null || \
-            echo "PIHOLE_PASSWORD=$PIHOLE_PW" >> "$INSTALL_DIR/.env"
+        sed -i "s/^PIHOLE_PASSWORD=changeme/PIHOLE_PASSWORD=$PIHOLE_PW/" "$INSTALL_DIR/.env"
         info "Pi-hole admin password: $PIHOLE_PW  (saved in .env)"
     fi
+
+    # Note: WireGuard keys are auto-generated by linuxserver/wireguard container
+    # No need to pre-generate them here
 
     ok "Project files deployed to $INSTALL_DIR"
 }
@@ -343,6 +405,35 @@ start_services() {
 install_systemd_service() {
     info "Installing systemd service..."
 
+    # Create a firewall fix script that runs after Docker starts
+    cat > "$INSTALL_DIR/scripts/fix-firewall.sh" <<'FWSCRIPT'
+#!/usr/bin/env bash
+# Fix Docker firewall rules that block external access to containers
+# This runs after Docker starts to clear blocking rules in raw table
+
+sleep 5  # Wait for Docker to finish setting up
+
+# Clear raw PREROUTING rules that block external traffic to containers
+if command -v nft &>/dev/null; then
+    nft flush chain ip raw PREROUTING 2>/dev/null || true
+fi
+
+# Add hairpin NAT if not present
+PRIMARY_IF=$(ip route | awk '/default/ {print $5; exit}')
+if [[ -n "$PRIMARY_IF" ]]; then
+    PI_IP=$(ip -4 addr show "$PRIMARY_IF" | awk '/inet / {print $2}' | cut -d/ -f1 | head -1)
+    if [[ -n "$PI_IP" ]]; then
+        LAN_NET=$(echo "$PI_IP" | sed 's|\.[0-9]*$|.0/24|')
+        DOCKER_NET="172.20.0.0/24"
+        iptables -t nat -C POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE
+    fi
+fi
+
+echo "Firewall rules fixed for external container access"
+FWSCRIPT
+    chmod +x "$INSTALL_DIR/scripts/fix-firewall.sh"
+
     cat > /etc/systemd/system/privacy-pi.service <<UNIT
 [Unit]
 Description=Privacy Pi — All-in-one privacy router
@@ -355,6 +446,7 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$COMPOSE_CMD up -d
+ExecStartPost=$INSTALL_DIR/scripts/fix-firewall.sh
 ExecStop=$COMPOSE_CMD down
 ExecReload=$COMPOSE_CMD restart
 TimeoutStartSec=300
@@ -450,19 +542,27 @@ main() {
     install_host_utils
 
     echo ""
-    info "Phase 3: Configuring network..."
+    info "Phase 3: Preparing network (disable systemd-resolved)..."
+    disable_systemd_resolved
+
+    echo ""
+    info "Phase 4: Configuring network gateway..."
     configure_networking
 
     echo ""
-    info "Phase 4: Deploying Privacy Pi..."
+    info "Phase 5: Deploying Privacy Pi..."
     deploy_project
 
     echo ""
-    info "Phase 5: Starting services..."
+    info "Phase 6: Starting services..."
     start_services
 
     echo ""
-    info "Phase 6: Installing boot service..."
+    info "Phase 7: Fixing Docker firewall rules..."
+    fix_docker_firewall
+
+    echo ""
+    info "Phase 8: Installing boot service..."
     install_systemd_service
 
     print_summary

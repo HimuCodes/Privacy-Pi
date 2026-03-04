@@ -18,8 +18,8 @@ app.use(cors());
 app.use(express.json());
 
 // ── Config paths ────────────────────────────────────────────
-const MODES_FILE = process.env.MODES_FILE || '/app/configs/privacy-modes.json';
-const ENV_FILE = process.env.ENV_FILE || '/app/.env';
+const MODES_FILE = process.env.MODES_FILE || '/opt/privacy-pi/configs/privacy-modes.json';
+const ENV_FILE = process.env.ENV_FILE || '/opt/privacy-pi/.env';
 
 // ── Helper functions ────────────────────────────────────────
 const CONTAINER_PREFIX = 'privacy-pi-';
@@ -272,10 +272,10 @@ app.post('/api/dns-mode', async (req, res) => {
         const unboundContainer = docker.getContainer(CONTAINER_PREFIX + 'unbound');
 
         // Use docker exec to swap the config
-        // The configs are bind-mounted at /opt/unbound/etc/unbound/custom/
+        // The configs are bind-mounted at /etc/unbound/custom/
         // We copy the right one to the active location
         const execCopy = await unboundContainer.exec({
-            Cmd: ['sh', '-c', `cp /opt/unbound/etc/unbound/custom/${configFile} /opt/unbound/etc/unbound/unbound.conf 2>/dev/null || true`],
+            Cmd: ['sh', '-c', `cp /etc/unbound/custom/${configFile} /etc/unbound/unbound.conf 2>/dev/null || true`],
             AttachStdout: true,
             AttachStderr: true,
         });
@@ -494,7 +494,7 @@ app.post('/api/network/killswitch/:action', async (req, res) => {
     }
 
     try {
-        const scriptPath = path.join(process.env.INSTALL_DIR || '/app/..', `scripts/vpn-killswitch.sh`);
+        const scriptPath = path.join('/opt/privacy-pi/scripts', `vpn-killswitch.sh`);
         const output = await runCommand(`${scriptPath} ${action}`);
         res.json({ action, output });
     } catch (err) {
@@ -505,7 +505,7 @@ app.post('/api/network/killswitch/:action', async (req, res) => {
 // Trigger Pi-hole adlist update (rebuilds gravity.db based on current privacy mode)
 app.post('/api/pihole/update-lists', async (req, res) => {
     try {
-        const scriptPath = path.join(process.env.INSTALL_DIR || '/app/..', 'scripts/update-adlists.sh');
+        const scriptPath = path.join('/opt/privacy-pi/scripts', 'update-adlists.sh');
 
         // Execute background update, return success immediately since it takes ~60s
         exec(`"${scriptPath}" > /var/log/privacy-pi-adlists.log 2>&1 &`, (error) => {
@@ -689,15 +689,226 @@ app.get('/api/network/map', async (req, res) => {
     }
 });
 
+// ── Tor API Routes ───────────────────────────────────────────
+
+// Get Tor status and circuit info
+app.get('/api/tor/status', async (req, res) => {
+    try {
+        const containerName = CONTAINER_PREFIX + 'tor';
+        const container = docker.getContainer(containerName);
+        
+        let torRunning = false;
+        let health = 'unknown';
+        
+        try {
+            const info = await container.inspect();
+            torRunning = info.State.Running;
+            health = info.State.Health ? info.State.Health.Status : 'no-healthcheck';
+        } catch {
+            return res.json({
+                enabled: false,
+                running: false,
+                message: 'Tor container not found. Start with: docker compose --profile tor up -d'
+            });
+        }
+
+        if (!torRunning) {
+            return res.json({
+                enabled: false,
+                running: false,
+                health,
+                message: 'Tor container exists but not running'
+            });
+        }
+
+        // Get external IP through Tor
+        let torIP = null;
+        let exitNode = null;
+        try {
+            const execCheck = await container.exec({
+                Cmd: ['curl', '-s', '--socks5', '127.0.0.1:9050', '--max-time', '10', 'https://check.torproject.org/api/ip'],
+                AttachStdout: true,
+                AttachStderr: true,
+            });
+            const stream = await execCheck.start();
+            let output = '';
+            await new Promise((resolve) => {
+                stream.on('data', chunk => { output += chunk.toString().replace(/^.{8}/gm, ''); });
+                stream.on('end', resolve);
+                stream.on('error', resolve);
+            });
+            
+            try {
+                const ipData = JSON.parse(output.trim());
+                torIP = ipData.IP;
+                if (ipData.IsTor) {
+                    exitNode = 'Active';
+                }
+            } catch { /* parse error */ }
+        } catch { /* curl failed */ }
+
+        res.json({
+            enabled: true,
+            running: torRunning,
+            health,
+            tor_ip: torIP,
+            exit_node: exitNode,
+            socks_proxy: '172.20.0.5:9050',
+            dns_port: '172.20.0.5:5353',
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Request new Tor identity (NEWNYM signal)
+app.post('/api/tor/newnym', async (req, res) => {
+    try {
+        const containerName = CONTAINER_PREFIX + 'tor';
+        const container = docker.getContainer(containerName);
+        
+        // Check if running
+        const info = await container.inspect();
+        if (!info.State.Running) {
+            return res.status(400).json({ error: 'Tor container not running' });
+        }
+
+        // Send NEWNYM signal via control port
+        const execNewnym = await container.exec({
+            Cmd: ['sh', '-c', 'echo -e "AUTHENTICATE\\nSIGNAL NEWNYM\\nQUIT" | nc 127.0.0.1 9051'],
+            AttachStdout: true,
+            AttachStderr: true,
+        });
+        const stream = await execNewnym.start();
+        let output = '';
+        await new Promise((resolve) => {
+            stream.on('data', chunk => { output += chunk.toString().replace(/^.{8}/gm, ''); });
+            stream.on('end', resolve);
+            stream.on('error', resolve);
+        });
+
+        // Check if NEWNYM was accepted
+        const newnymSuccess = output.includes('250 OK');
+
+        // Wait for new circuit
+        await new Promise(resolve => setTimeout(resolve, 2000));
+
+        // Get new IP
+        let newIP = null;
+        try {
+            const execCheck = await container.exec({
+                Cmd: ['curl', '-s', '--socks5', '127.0.0.1:9050', '--max-time', '15', 'https://check.torproject.org/api/ip'],
+                AttachStdout: true,
+                AttachStderr: true,
+            });
+            const checkStream = await execCheck.start();
+            let ipOutput = '';
+            await new Promise((resolve) => {
+                checkStream.on('data', chunk => { ipOutput += chunk.toString().replace(/^.{8}/gm, ''); });
+                checkStream.on('end', resolve);
+                checkStream.on('error', resolve);
+            });
+            
+            try {
+                const ipData = JSON.parse(ipOutput.trim());
+                newIP = ipData.IP;
+            } catch { /* parse error */ }
+        } catch { /* curl failed */ }
+
+        res.json({
+            success: newnymSuccess,
+            message: newnymSuccess ? 'New Tor identity acquired' : 'NEWNYM sent (may take a moment)',
+            new_ip: newIP,
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Enable Tor (start container)
+app.post('/api/tor/enable', async (req, res) => {
+    try {
+        const containerName = CONTAINER_PREFIX + 'tor';
+        const container = docker.getContainer(containerName);
+        
+        try {
+            const info = await container.inspect();
+            if (info.State.Running) {
+                return res.json({ success: true, message: 'Tor already running' });
+            }
+            await container.start();
+        } catch {
+            // Container doesn't exist - need to create it
+            return res.status(400).json({
+                error: 'Tor container not found',
+                hint: 'Run: docker compose --profile tor up -d'
+            });
+        }
+
+        res.json({ success: true, message: 'Tor started' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Disable Tor (stop container)
+app.post('/api/tor/disable', async (req, res) => {
+    try {
+        const containerName = CONTAINER_PREFIX + 'tor';
+        const container = docker.getContainer(containerName);
+        
+        try {
+            const info = await container.inspect();
+            if (!info.State.Running) {
+                return res.json({ success: true, message: 'Tor already stopped' });
+            }
+            await container.stop();
+        } catch {
+            return res.json({ success: true, message: 'Tor container not found' });
+        }
+
+        res.json({ success: true, message: 'Tor stopped' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Get Privoxy status (HTTP proxy that routes through Tor)
+app.get('/api/proxy/status', async (req, res) => {
+    try {
+        const containerName = CONTAINER_PREFIX + 'privoxy';
+        const container = docker.getContainer(containerName);
+        
+        try {
+            const info = await container.inspect();
+            res.json({
+                enabled: info.State.Running,
+                running: info.State.Running,
+                health: info.State.Health ? info.State.Health.Status : 'no-healthcheck',
+                http_proxy: '192.168.1.150:8118',
+                forwards_to: 'Tor SOCKS5 (172.20.0.5:9050)',
+            });
+        } catch {
+            res.json({
+                enabled: false,
+                running: false,
+                message: 'Privoxy container not found. Start with: docker compose --profile proxy up -d'
+            });
+        }
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // Mobile Onboarding Flow
 app.get('/api/system/onboarding', (req, res) => {
-    const onboardedFile = path.join(process.env.INSTALL_DIR || '/app/..', '.onboarded');
+    const onboardedFile = path.join('/opt/privacy-pi', '.onboarded');
     res.json({ is_first_run: !fs.existsSync(onboardedFile) });
 });
 
 app.post('/api/system/onboarding/complete', (req, res) => {
     try {
-        const onboardedFile = path.join(process.env.INSTALL_DIR || '/app/..', '.onboarded');
+        const onboardedFile = path.join('/opt/privacy-pi', '.onboarded');
         fs.writeFileSync(onboardedFile, new Date().toISOString());
         res.json({ success: true, message: 'Onboarding marked as complete.' });
     } catch (err) {

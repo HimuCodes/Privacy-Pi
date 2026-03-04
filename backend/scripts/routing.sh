@@ -36,20 +36,33 @@ net.ipv6.conf.all.accept_redirects = 0
 net.ipv4.conf.all.rp_filter = 1
 EOF
 
-    # NAT masquerade
+    # NAT masquerade for outbound traffic
     iptables -t nat -C POSTROUTING -o "$PRIMARY_IF" -j MASQUERADE 2>/dev/null || \
         iptables -t nat -A POSTROUTING -o "$PRIMARY_IF" -j MASQUERADE
 
-    # Transparent DNS redirect — all DNS to Pi-hole
-    iptables -t nat -C PREROUTING -i "$PRIMARY_IF" -p udp --dport 53 \
-        -j REDIRECT --to-port "$DNS_PORT" 2>/dev/null || \
-        iptables -t nat -A PREROUTING -i "$PRIMARY_IF" -p udp --dport 53 \
-            -j REDIRECT --to-port "$DNS_PORT"
+    # Hairpin NAT: allow LAN clients to access Pi's external IP and reach containers
+    # This is needed for DNS queries to the Pi's external IP to work
+    local PI_SUBNET
+    PI_SUBNET=$(ip -4 addr show "$PRIMARY_IF" | awk '/inet / {print $2}' | head -1)
+    if [[ -n "$PI_SUBNET" ]]; then
+        local DOCKER_NET="172.20.0.0/24"
+        # Remove /XX suffix and replace last octet with 0/24 for subnet
+        local LAN_NET
+        LAN_NET=$(echo "$PI_SUBNET" | sed 's|\.[0-9]*/[0-9]*|.0/24|')
+        iptables -t nat -C POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE
+        info "Hairpin NAT: $LAN_NET -> $DOCKER_NET"
+    fi
 
-    iptables -t nat -C PREROUTING -i "$PRIMARY_IF" -p tcp --dport 53 \
-        -j REDIRECT --to-port "$DNS_PORT" 2>/dev/null || \
-        iptables -t nat -A PREROUTING -i "$PRIMARY_IF" -p tcp --dport 53 \
-            -j REDIRECT --to-port "$DNS_PORT"
+    # Clear any raw table rules that block container access
+    # Docker's network isolation can add rules that prevent external access
+    if command -v nft &>/dev/null; then
+        nft flush chain ip raw PREROUTING 2>/dev/null || true
+    fi
+
+    # NOTE: We do NOT add REDIRECT rules here. Docker handles port forwarding
+    # for Pi-hole (port 53) via its own DNAT rules. REDIRECT rules conflict
+    # with Docker's port forwarding and break external DNS access.
 
     # Protect the Pi itself
     iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || \
@@ -64,10 +77,16 @@ teardown_gateway() {
     info "Removing gateway configuration..."
 
     iptables -t nat -D POSTROUTING -o "$PRIMARY_IF" -j MASQUERADE 2>/dev/null || true
-    iptables -t nat -D PREROUTING -i "$PRIMARY_IF" -p udp --dport 53 \
-        -j REDIRECT --to-port "$DNS_PORT" 2>/dev/null || true
-    iptables -t nat -D PREROUTING -i "$PRIMARY_IF" -p tcp --dport 53 \
-        -j REDIRECT --to-port "$DNS_PORT" 2>/dev/null || true
+    
+    # Remove hairpin NAT rules
+    local PI_SUBNET
+    PI_SUBNET=$(ip -4 addr show "$PRIMARY_IF" | awk '/inet / {print $2}' | head -1)
+    if [[ -n "$PI_SUBNET" ]]; then
+        local DOCKER_NET="172.20.0.0/24"
+        local LAN_NET
+        LAN_NET=$(echo "$PI_SUBNET" | sed 's|\.[0-9]*/[0-9]*|.0/24|')
+        iptables -t nat -D POSTROUTING -s "$LAN_NET" -d "$DOCKER_NET" -j MASQUERADE 2>/dev/null || true
+    fi
 
     ok "Gateway rules removed."
 }

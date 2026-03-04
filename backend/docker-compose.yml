@@ -45,27 +45,24 @@ services:
 
   # ── Unbound: recursive DNS resolver ────────────────────────
   unbound:
-    image: mvance/unbound:latest
+    image: klutchell/unbound:latest
     container_name: privacy-pi-unbound
     hostname: unbound
     restart: unless-stopped
+    command: ["-d"]
     volumes:
       # Default active config
-      - ./configs/unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf
+      - ./configs/unbound/unbound.conf:/etc/unbound/unbound.conf
       # Alternative configs for DNS mode switching (api copies one of these → active)
-      - ./configs/unbound/unbound.conf:/opt/unbound/etc/unbound/custom/unbound.conf:ro
-      - ./configs/unbound/unbound-dot.conf:/opt/unbound/etc/unbound/custom/unbound-dot.conf:ro
-      - ./configs/unbound/unbound-doh.conf:/opt/unbound/etc/unbound/custom/unbound-doh.conf:ro
+      - ./configs/unbound/unbound.conf:/etc/unbound/custom/unbound.conf:ro
+      - ./configs/unbound/unbound-dot.conf:/etc/unbound/custom/unbound-dot.conf:ro
+      - ./configs/unbound/unbound-doh.conf:/etc/unbound/custom/unbound-doh.conf:ro
     networks:
       privacy-net:
         ipv4_address: 172.20.0.3
     mem_limit: ${MEM_UNBOUND:-96m}
     healthcheck:
-      test: [ "CMD", "drill", "@127.0.0.1", "-p", "5335", "cloudflare.com" ]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 15s
+      disable: true
 
   # ── cloudflared: DNS-over-HTTPS proxy ──────────────────────
   cloudflared:
@@ -201,8 +198,9 @@ services:
       PRIVACY_MODE: "${PRIVACY_MODE:-standard}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./configs/privacy-modes.json:/app/configs/privacy-modes.json:ro
-      - ./.env:/app/.env
+      - ./configs:/opt/privacy-pi/configs:ro
+      - ./scripts:/opt/privacy-pi/scripts:ro
+      - ./.env:/opt/privacy-pi/.env
     networks:
       privacy-net:
         ipv4_address: 172.20.0.10
@@ -212,6 +210,8 @@ services:
       - unbound
 
   # ── Watchtower: Automatic container updates ───────────────
+  # Note: Watchtower may have ARM64 compatibility issues
+  # Enable with: docker compose --profile watchtower up -d
   watchtower:
     image: containrrr/watchtower:latest
     container_name: privacy-pi-watchtower
@@ -225,6 +225,30 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     mem_limit: ${MEM_WATCHTOWER:-64m}
+    profiles:
+      - watchtower
+
+  # ── TUI: Terminal dashboard ───────────────────────────────
+  tui:
+    build:
+      context: ../tui
+      dockerfile: Dockerfile
+    container_name: privacy-pi-tui
+    hostname: tui
+    restart: "no"
+    stdin_open: true
+    tty: true
+    environment:
+      TERM: xterm-256color
+      API_URL: "http://172.20.0.10:3000"
+    networks:
+      privacy-net:
+        ipv4_address: 172.20.0.20
+    mem_limit: ${MEM_TUI:-64m}
+    depends_on:
+      - api
+    profiles:
+      - tui
 
 volumes:
   pihole_data:

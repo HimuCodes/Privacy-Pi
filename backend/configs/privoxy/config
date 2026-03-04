@@ -1,45 +1,19 @@
 # Privoxy configuration for Privacy Pi
-# HTTP privacy proxy — strips tracking headers, blocks trackers
-# Routes through Tor when in Maximum/Paranoid mode
+# HTTP privacy proxy — routes through Tor SOCKS5
 
 # Listen on all interfaces (Docker network)
-listen-address  0.0.0.0:8118
+listen-address 0.0.0.0:8118
 
 # Forward traffic through Tor SOCKS proxy
-# (Tor container at 172.20.0.5:9050)
-forward-socks5  /  172.20.0.5:9050  .
+forward-socks5 / 172.20.0.5:9050 .
 
-# Toggle off Tor forwarding for Enhanced mode (just header stripping)
-# Uncomment the line below and comment the forward-socks5 line above
-# forward  /  .
-
-# Privacy: remove tracking headers
-# ─────────────────────────────────
-# User-Agent masking
-hide-user-agent 1
-
-# Block referrer leaking
-hide-referrer force
-
-# Strip "from" header
-hide-from-header 1
-
-# Remove identifying headers
-hide-accept-language 1
-hide-content-type 0
-
-# Block cookies from known trackers
-crunch-incoming-cookies 0
-crunch-outgoing-cookies 0
-session-cookies-only 1
-
-# Filtering
+# Toggle filtering
 toggle 1
 enable-remote-toggle 0
 enable-remote-http-toggle 0
 enable-edit-actions 0
 
-# Logging (minimal)
+# Logging (minimal for performance)
 logdir /var/log/privoxy
 logfile privoxy.log
 debug 0
@@ -50,10 +24,3 @@ socket-timeout 300
 keep-alive-timeout 5
 tolerate-pipelining 1
 connection-sharing 1
-
-# Filter files
-filterfile default.filter
-
-# Actions files (privacy filtering rules)
-actionsfile match-all.action
-actionsfile default.action

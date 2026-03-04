@@ -16,6 +16,10 @@ SocksPolicy reject *
 # Data directory
 DataDirectory /var/lib/tor
 
+# Control port for API commands (NEWNYM, etc.)
+ControlPort 9051
+CookieAuthentication 0
+
 # Logging (minimal)
 Log notice file /var/log/tor/notices.log
 
