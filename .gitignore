@@ -1,0 +1,36 @@
+# Environment / secrets
+backend/.env
+.env
+*.env.local
+
+# Compiled binaries
+tui/privacy-pi
+tui/privacy-pi-test
+
+# Go
+*.exe
+*.out
+*.test
+
+# Docker volumes / runtime
+backend/wireguard/
+backend/pihole/
+backend/unbound/
+backend/dnsmasq/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node
+node_modules/
+
+# Backups
+*.bak
+*.backup
