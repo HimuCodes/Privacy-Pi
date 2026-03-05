@@ -208,6 +208,59 @@ install_host_utils() {
     ok "Host utilities installed."
 }
 
+# ── Install Tailscale ──────────────────────────────────────────────
+install_tailscale() {
+    if [[ "$VPN_TYPE" != "tailscale" && "$VPN_TYPE" != "both" ]]; then
+        info "Skipping Tailscale (VPN_TYPE=$VPN_TYPE)"
+        return 0
+    fi
+    
+    if command -v tailscale &>/dev/null; then
+        ok "Tailscale already installed: $(tailscale version | head -1)"
+        return 0
+    fi
+    
+    info "Installing Tailscale..."
+    curl -fsSL https://tailscale.com/install.sh | sh
+    
+    systemctl enable --now tailscaled
+    ok "Tailscale installed. Run 'sudo tailscale up' to authenticate."
+}
+
+# ── Prompt VPN type ───────────────────────────────────────────────
+prompt_vpn_type() {
+    echo ""
+    echo -e "${BOLD}${CYAN}─────────────────────────────────────────────────────${NC}"
+    echo -e "${BOLD}  VPN Setup - Remote Access Method${NC}"
+    echo -e "${BOLD}${CYAN}─────────────────────────────────────────────────────${NC}"
+    echo ""
+    echo "  [1] WireGuard only"
+    echo "      Requires port forwarding (UDP 51820) on router"
+    echo ""
+    echo "  [2] Tailscale only (recommended for CGNAT/Airtel)"
+    echo "      Works through any NAT/firewall automatically"
+    echo "      Requires free Tailscale account"
+    echo ""
+    echo "  [3] Both WireGuard + Tailscale"
+    echo "      Maximum flexibility"
+    echo ""
+    echo "  [4] None (skip VPN)"
+    echo ""
+    
+    while true; do
+        read -p "Choose [1-4]: " choice
+        case $choice in
+            1) VPN_TYPE="wireguard"; break ;;
+            2) VPN_TYPE="tailscale"; break ;;
+            3) VPN_TYPE="both"; break ;;
+            4) VPN_TYPE="none"; break ;;
+            *) echo "Enter 1, 2, 3, or 4" ;;
+        esac
+    done
+    
+    ok "VPN type: $VPN_TYPE"
+}
+
 # ── Disable systemd-resolved (frees port 53 for Pi-hole) ────
 disable_systemd_resolved() {
     if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
@@ -396,6 +449,22 @@ start_services() {
     # Start in default mode (standard — Pi-hole + Unbound only)
     # This uses the least RAM on a 2 GB Pi
     $COMPOSE_CMD up -d pihole unbound api
+    
+    # Wait for Pi-hole to be ready
+    sleep 10
+    
+    # Set Pi-hole password explicitly (WEBPASSWORD env var only works on first run)
+    PIHOLE_PW=$(grep "PIHOLE_PASSWORD=" "$INSTALL_DIR/.env" 2>/dev/null | cut -d= -f2)
+    if [[ -n "$PIHOLE_PW" ]]; then
+        info "Setting Pi-hole password..."
+        docker exec privacy-pi-pihole pihole setpassword "$PIHOLE_PW" > /dev/null 2>&1 || true
+    fi
+    
+    # Start WireGuard if selected
+    if [[ "$VPN_TYPE" == "wireguard" || "$VPN_TYPE" == "both" ]]; then
+        info "Starting WireGuard..."
+        $COMPOSE_CMD --profile vpn up -d
+    fi
 
     ok "Core services started (Standard privacy mode)."
     info "Use the dashboard or API to switch privacy modes."
@@ -461,6 +530,216 @@ UNIT
     ok "Systemd service installed (auto-starts on boot)."
 }
 
+# ── Build TUI ─────────────────────────────────────────────────
+build_tui() {
+    info "Building TUI dashboard..."
+
+    cd "$INSTALL_DIR"
+
+    # Check if TUI Dockerfile exists
+    if [[ ! -f "$INSTALL_DIR/tui/Dockerfile" ]] && [[ ! -f "$INSTALL_DIR/backend/tui/Dockerfile" ]]; then
+        # Check if we have pre-built binaries
+        if [[ -f "$INSTALL_DIR/tui/privacy-pi" ]]; then
+            ok "TUI binaries already present"
+            return 0
+        fi
+        warn "TUI source not found. Skipping TUI build."
+        return 0
+    fi
+
+    # Build TUI container
+    if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
+        $COMPOSE_CMD --profile tui build --quiet tui 2>/dev/null || true
+    fi
+
+    # Extract TUI binaries from container
+    mkdir -p "$INSTALL_DIR/tui"
+    if docker image inspect privacy-pi-tui &>/dev/null; then
+        docker run --rm --entrypoint="" -v "$INSTALL_DIR/tui:/out" privacy-pi-tui \
+            sh -c "cp /app/privacy-pi /app/privacy-pi-test /out/ 2>/dev/null" || true
+        chmod +x "$INSTALL_DIR/tui/privacy-pi" "$INSTALL_DIR/tui/privacy-pi-test" 2>/dev/null || true
+        ok "TUI dashboard built"
+    else
+        warn "TUI container not built. TUI will not be available."
+    fi
+}
+
+# ── Create helper commands ────────────────────────────────────
+create_helper_commands() {
+    info "Creating helper commands..."
+
+    # TUI launcher - sources .env for PIHOLE_PASSWORD
+    cat > /usr/local/bin/privacy-pi << 'HELPER_EOF'
+#!/bin/bash
+# Privacy-Pi TUI Dashboard Launcher
+# Sources .env for PIHOLE_PASSWORD authentication
+
+# Find and source .env file
+for ENV_PATH in /opt/privacy-pi/backend/.env /opt/privacy-pi/.env; do
+    if [[ -f "$ENV_PATH" ]]; then
+        set -a
+        source "$ENV_PATH"
+        set +a
+        break
+    fi
+done
+export PIHOLE_PASSWORD
+
+# Find TUI binary
+for TUI_PATH in /opt/privacy-pi/tui /opt/privacy-pi/backend/tui; do
+    if [[ -x "$TUI_PATH/privacy-pi" ]]; then
+        cd "$TUI_PATH"
+        exec ./privacy-pi "$@"
+    fi
+done
+
+echo "TUI not found. Run: privacy-pi-test to verify installation."
+exit 1
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi
+
+    # Test suite launcher
+    cat > /usr/local/bin/privacy-pi-test << 'HELPER_EOF'
+#!/bin/bash
+# Privacy-Pi Test Suite
+
+# Find and source .env file
+for ENV_PATH in /opt/privacy-pi/backend/.env /opt/privacy-pi/.env; do
+    if [[ -f "$ENV_PATH" ]]; then
+        set -a
+        source "$ENV_PATH"
+        set +a
+        break
+    fi
+done
+export PIHOLE_PASSWORD
+
+# Find test binary
+for TUI_PATH in /opt/privacy-pi/tui /opt/privacy-pi/backend/tui; do
+    if [[ -x "$TUI_PATH/privacy-pi-test" ]]; then
+        cd "$TUI_PATH"
+        exec ./privacy-pi-test "$@"
+    fi
+done
+
+echo "Test suite not found."
+exit 1
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi-test
+
+    # Status command
+    cat > /usr/local/bin/privacy-pi-status << 'HELPER_EOF'
+#!/bin/bash
+docker ps --format "table {{.Names}}\t{{.Status}}" | grep -E "NAMES|privacy-pi"
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi-status
+
+    # Restart command
+    cat > /usr/local/bin/privacy-pi-restart << 'HELPER_EOF'
+#!/bin/bash
+for DIR in /opt/privacy-pi/backend /opt/privacy-pi; do
+    if [[ -f "$DIR/docker-compose.yml" ]]; then
+        cd "$DIR"
+        docker compose -p privacy-pi --profile tor --profile proxy --profile vpn restart
+        exit $?
+    fi
+done
+echo "Privacy-Pi not found"
+exit 1
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi-restart
+
+    # Logs command
+    cat > /usr/local/bin/privacy-pi-logs << 'HELPER_EOF'
+#!/bin/bash
+SERVICE="${1:-}"
+for DIR in /opt/privacy-pi/backend /opt/privacy-pi; do
+    if [[ -f "$DIR/docker-compose.yml" ]]; then
+        cd "$DIR"
+        if [[ -n "$SERVICE" ]]; then
+            docker compose -p privacy-pi logs -f "$SERVICE"
+        else
+            docker compose -p privacy-pi logs -f
+        fi
+        exit $?
+    fi
+done
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi-logs
+
+    # Password reset command
+    cat > /usr/local/bin/privacy-pi-password << 'HELPER_EOF'
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# -ge 1 ]]; then
+    PASSWORD="$1"
+else
+    read -sp "Enter new Pi-hole password: " PASSWORD
+    echo
+    read -sp "Confirm password: " PASSWORD2
+    echo
+    if [[ "$PASSWORD" != "$PASSWORD2" ]]; then
+        echo "Passwords do not match"
+        exit 1
+    fi
+fi
+
+if [[ -z "$PASSWORD" ]]; then
+    echo "Password cannot be empty"
+    exit 1
+fi
+
+# Set password in Pi-hole container
+if ! docker exec privacy-pi-pihole pihole setpassword "$PASSWORD"; then
+    echo "Failed to set Pi-hole password. Is the container running?"
+    exit 1
+fi
+
+# Update .env file
+for ENV_PATH in /opt/privacy-pi/backend/.env /opt/privacy-pi/.env; do
+    if [[ -f "$ENV_PATH" ]]; then
+        if grep -q "^PIHOLE_PASSWORD=" "$ENV_PATH"; then
+            sed -i "s/^PIHOLE_PASSWORD=.*/PIHOLE_PASSWORD=$PASSWORD/" "$ENV_PATH"
+        else
+            echo "PIHOLE_PASSWORD=$PASSWORD" >> "$ENV_PATH"
+        fi
+        echo "Password updated in $ENV_PATH"
+        break
+    fi
+done
+
+echo "Pi-hole password updated successfully"
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi-password
+
+    # Update command
+    cat > /usr/local/bin/privacy-pi-update << 'HELPER_EOF'
+#!/bin/bash
+set -euo pipefail
+
+for DIR in /opt/privacy-pi/backend /opt/privacy-pi; do
+    if [[ -f "$DIR/docker-compose.yml" ]]; then
+        cd "$DIR"
+        echo "Pulling latest images..."
+        docker compose -p privacy-pi pull
+        echo "Rebuilding custom images..."
+        docker compose -p privacy-pi build
+        echo "Restarting services..."
+        docker compose -p privacy-pi --profile tor --profile proxy --profile vpn up -d
+        echo "Update complete"
+        docker compose -p privacy-pi ps
+        exit 0
+    fi
+done
+echo "Privacy-Pi not found"
+exit 1
+HELPER_EOF
+    chmod +x /usr/local/bin/privacy-pi-update
+
+    ok "Helper commands created: privacy-pi, privacy-pi-test, privacy-pi-status, privacy-pi-restart, privacy-pi-logs, privacy-pi-password, privacy-pi-update"
+}
+
 # ── Summary ──────────────────────────────────────────────────
 print_summary() {
     # Get host IP
@@ -481,16 +760,41 @@ print_summary() {
     echo -e "  ${BOLD}Privacy Mode:${NC}  Standard (Pi-hole + Unbound)"
     echo -e "  ${BOLD}Install Dir:${NC}   $INSTALL_DIR"
     echo ""
+    echo -e "  ${CYAN}Commands:${NC}"
+    echo -e "    privacy-pi           Launch TUI dashboard"
+    echo -e "    privacy-pi-test      Run test suite"
+    echo -e "    privacy-pi-status    Show container status"
+    echo -e "    privacy-pi-restart   Restart all services"
+    echo -e "    privacy-pi-logs      View logs (optionally: privacy-pi-logs pihole)"
+    echo -e "    privacy-pi-password  Change Pi-hole password"
+    echo -e "    privacy-pi-update    Update to latest images"
+    echo ""
     echo -e "  ${CYAN}Next steps:${NC}"
     echo -e "  1. Point your router's DNS to ${BOLD}$HOST_IP${NC}"
     echo -e "     OR set per-device DNS to $HOST_IP"
-    echo -e "  2. Visit the dashboard to switch privacy modes"
-    echo -e "  3. Scan the WireGuard QR from the dashboard for VPN"
+    echo -e "  2. Run ${BOLD}privacy-pi${NC} to launch the dashboard"
+    echo -e "  3. Run ${BOLD}privacy-pi-test${NC} to verify everything works"
     echo ""
-    echo -e "  ${CYAN}Manage:${NC}"
+    echo -e "  ${CYAN}Systemd:${NC}"
     echo -e "  sudo systemctl {start|stop|restart|status} privacy-pi"
-    echo -e "  cd $INSTALL_DIR && docker compose logs -f"
     echo ""
+    
+    # Tailscale instructions
+    if [[ "$VPN_TYPE" == "tailscale" || "$VPN_TYPE" == "both" ]]; then
+        echo -e "  ${CYAN}Tailscale Setup:${NC}"
+        echo -e "  Run: ${BOLD}sudo tailscale up${NC}"
+        echo -e "  Then install Tailscale app on your phone/laptop"
+        echo -e "  and login with the same account."
+        echo ""
+    fi
+    
+    # WireGuard instructions
+    if [[ "$VPN_TYPE" == "wireguard" || "$VPN_TYPE" == "both" ]]; then
+        echo -e "  ${CYAN}WireGuard Setup:${NC}"
+        echo -e "  Show QR: docker exec privacy-pi-wireguard /app/show-peer 1"
+        echo -e "  Note: Requires UDP port 51820 forwarded on router"
+        echo ""
+    fi
 }
 
 # ── Parse arguments ──────────────────────────────────────────
@@ -500,6 +804,10 @@ parse_args() {
             --dry-run)     DRY_RUN=true;     shift ;;
             --skip-network) SKIP_NETWORK=true; shift ;;
             --install-dir)  INSTALL_DIR="$2"; shift 2 ;;
+            --vpn-type)
+                VPN_TYPE="$2"
+                shift 2
+                ;;
             --help|-h)
                 echo "Usage: sudo ./setup.sh [OPTIONS]"
                 echo ""
@@ -507,6 +815,7 @@ parse_args() {
                 echo "  --dry-run          Show what would be done without making changes"
                 echo "  --skip-network     Skip network gateway configuration"
                 echo "  --install-dir DIR  Install to DIR (default: /opt/privacy-pi)"
+                echo "  --vpn-type TYPE    VPN type: wireguard, tailscale, both, none (default: both)"
                 echo "  --help, -h         Show this help"
                 exit 0
                 ;;
@@ -542,6 +851,11 @@ main() {
     install_host_utils
 
     echo ""
+    info "Phase 2.5: VPN Setup..."
+    prompt_vpn_type
+    install_tailscale
+
+    echo ""
     info "Phase 3: Preparing network (disable systemd-resolved)..."
     disable_systemd_resolved
 
@@ -564,6 +878,14 @@ main() {
     echo ""
     info "Phase 8: Installing boot service..."
     install_systemd_service
+
+    echo ""
+    info "Phase 9: Building TUI dashboard..."
+    build_tui
+
+    echo ""
+    info "Phase 10: Creating helper commands..."
+    create_helper_commands
 
     print_summary
 }

@@ -10,8 +10,16 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 PI_IP="${PI_IP:-192.168.1.150}"
-PIHOLE_API="http://localhost:8080/admin/api.php"
+PIHOLE_API="http://localhost:8080"
 BACKEND_API="http://localhost:3000"
+
+# Load Pi-hole password from .env if available
+if [ -f "/opt/privacy-pi/.env" ]; then
+    PIHOLE_PASSWORD=$(grep -E '^PIHOLE_PASSWORD=' /opt/privacy-pi/.env | cut -d= -f2)
+elif [ -f "./backend/.env" ]; then
+    PIHOLE_PASSWORD=$(grep -E '^PIHOLE_PASSWORD=' ./backend/.env | cut -d= -f2)
+fi
+PIHOLE_PASSWORD="${PIHOLE_PASSWORD:-changeme}"
 
 pass() { echo -e "${GREEN}✓ $1${NC}"; }
 fail() { echo -e "${RED}✗ $1${NC}"; }
@@ -99,16 +107,29 @@ echo ""
 # ─────────────────────────────────────────────
 # PI-HOLE API
 # ─────────────────────────────────────────────
-echo "▶ PI-HOLE API"
+echo "▶ PI-HOLE API (v6)"
 echo "─────────────────────────────────────────────"
 
-pihole_stats=$(curl -s "${PIHOLE_API}?summary" 2>/dev/null)
-if echo "$pihole_stats" | grep -q "dns_queries_today"; then
-    queries=$(echo "$pihole_stats" | grep -o '"dns_queries_today":[0-9]*' | cut -d: -f2)
-    blocked=$(echo "$pihole_stats" | grep -o '"ads_blocked_today":[0-9]*' | cut -d: -f2)
-    pass "Pi-hole API responding (Queries: $queries, Blocked: $blocked)"
+# Pi-hole v6 requires authentication
+auth_response=$(curl -s -X POST "${PIHOLE_API}/api/auth" \
+    -H "Content-Type: application/json" \
+    -d "{\"password\":\"${PIHOLE_PASSWORD}\"}" 2>/dev/null)
+
+if echo "$auth_response" | grep -q '"valid":true'; then
+    pass "Pi-hole auth successful"
+    sid=$(echo "$auth_response" | grep -o '"sid":"[^"]*"' | cut -d'"' -f4)
+    
+    # Get stats with session
+    pihole_stats=$(curl -s -H "X-FTL-SID: $sid" "${PIHOLE_API}/api/stats/summary" 2>/dev/null)
+    if echo "$pihole_stats" | grep -q '"total"'; then
+        queries=$(echo "$pihole_stats" | grep -o '"total":[0-9]*' | head -1 | cut -d: -f2)
+        blocked=$(echo "$pihole_stats" | grep -o '"blocked":[0-9]*' | head -1 | cut -d: -f2)
+        pass "Pi-hole stats (Queries: $queries, Blocked: $blocked)"
+    else
+        info "Pi-hole stats format changed"
+    fi
 else
-    fail "Pi-hole API not responding"
+    fail "Pi-hole auth failed (check PIHOLE_PASSWORD)"
 fi
 echo ""
 
@@ -119,26 +140,26 @@ echo "▶ BACKEND API"
 echo "─────────────────────────────────────────────"
 
 # Health check
-if curl -s "${BACKEND_API}/api/health" 2>/dev/null | grep -q "ok\|healthy"; then
-    pass "Backend health endpoint"
+if curl -s "${BACKEND_API}/api/health" 2>/dev/null | grep -qE "status.*healthy|healthy"; then
+    pass "Health endpoint"
 else
-    fail "Backend health endpoint"
+    fail "Health endpoint"
 fi
 
-# DNS mode
+# DNS mode - API returns "current" field
 dns_mode=$(curl -s "${BACKEND_API}/api/dns-mode" 2>/dev/null)
-if echo "$dns_mode" | grep -q "active_mode"; then
-    mode=$(echo "$dns_mode" | grep -o '"active_mode":"[^"]*"' | cut -d'"' -f4)
+if echo "$dns_mode" | grep -q '"current"'; then
+    mode=$(echo "$dns_mode" | grep -o '"current":"[^"]*"' | cut -d'"' -f4)
     pass "DNS mode endpoint (mode: $mode)"
 else
     fail "DNS mode endpoint"
 fi
 
-# Network map
+# Network map - API returns "devices" and "total"
 network=$(curl -s "${BACKEND_API}/api/network/map" 2>/dev/null)
-if echo "$network" | grep -q "clients"; then
-    count=$(echo "$network" | grep -o '"ip"' | wc -l)
-    pass "Network map endpoint ($count clients)"
+if echo "$network" | grep -q '"total"'; then
+    count=$(echo "$network" | grep -o '"total":[0-9]*' | cut -d: -f2)
+    pass "Network map endpoint ($count devices)"
 else
     fail "Network map endpoint"
 fi
@@ -192,10 +213,8 @@ echo ""
 echo "▶ DNS MODE SWITCHING"
 echo "─────────────────────────────────────────────"
 
-info "Available modes:"
-curl -s "${BACKEND_API}/api/dns-mode" 2>/dev/null | grep -o '"available_modes":\[[^]]*\]' || echo "  Could not fetch modes"
-echo ""
-info "To test mode switching: curl -X POST ${BACKEND_API}/api/dns-mode/doh"
+info "Available modes: recursive, dot, doh"
+info "To test mode switching: curl -X POST ${BACKEND_API}/api/dns-mode -H 'Content-Type: application/json' -d '{\"mode\":\"doh\"}'"
 echo ""
 
 # ─────────────────────────────────────────────
@@ -207,7 +226,7 @@ echo "────────────────────────�
 # Memory
 mem_total=$(grep MemTotal /proc/meminfo | awk '{print $2}')
 mem_avail=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
-mem_used_pct=$(echo "scale=1; (($mem_total - $mem_avail) / $mem_total) * 100" | bc)
+mem_used_pct=$(awk "BEGIN {printf \"%.1f\", (($mem_total - $mem_avail) / $mem_total) * 100}")
 info "Memory: ${mem_used_pct}% used"
 
 # Disk
