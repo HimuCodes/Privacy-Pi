@@ -1,12 +1,12 @@
-FROM node:20-alpine
+FROM oven/bun:alpine
 
 WORKDIR /app
 
 COPY package.json ./
-RUN npm install --production && npm cache clean --force
+RUN bun install --production
 
 COPY server.js ./
 
 EXPOSE 3000
 
-CMD ["node", "server.js"]
+CMD ["bun", "run", "server.js"]
