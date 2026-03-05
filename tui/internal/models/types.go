@@ -58,3 +58,25 @@ type ProxyStatus struct {
 	ForwardsTo string `json:"forwards_to"`
 	Message    string `json:"message"`
 }
+
+type WireGuardPeer struct {
+	PublicKey       string `json:"public_key"`
+	Endpoint        string `json:"endpoint"`
+	AllowedIPs      string `json:"allowed_ips"`
+	LatestHandshake string `json:"latest_handshake"`
+	Transfer        string `json:"transfer"`
+}
+
+type WireGuardStatus struct {
+	Running bool            `json:"running"`
+	Health  string          `json:"health"`
+	Peers   []WireGuardPeer `json:"peers"`
+	Message string          `json:"message"`
+}
+
+type WireGuardQR struct {
+	Peer   int    `json:"peer"`
+	Config string `json:"config"`
+	QR     string `json:"qr"`
+	Error  string `json:"error"`
+}

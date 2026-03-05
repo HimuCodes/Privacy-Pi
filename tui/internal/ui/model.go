@@ -75,6 +75,7 @@ const (
 	tabNetwork
 	tabDNS
 	tabTor
+	tabWireGuard
 	tabContainers
 )
 
@@ -101,6 +102,14 @@ type torStatusMsg struct {
 }
 type torNewIdentityMsg struct {
 	tor *models.TorStatus
+	err error
+}
+type wgStatusMsg struct {
+	status *models.WireGuardStatus
+	err    error
+}
+type wgQRMsg struct {
+	qr  *models.WireGuardQR
 	err error
 }
 
@@ -144,6 +153,10 @@ type Model struct {
 	dnsMode      *models.DNSMode
 	torStatus    *models.TorStatus
 	proxyStatus  *models.ProxyStatus
+	wgStatus     *models.WireGuardStatus
+	wgQR         *models.WireGuardQR
+	wgPeerCount  int
+	wgSelectedPeer int
 
 	// UI state
 	selectedDNS  int
@@ -159,11 +172,13 @@ func NewModel() Model {
 	s.Style = lipgloss.NewStyle().Foreground(primaryColor)
 
 	return Model{
-		activeTab:  tabDashboard,
-		spinner:    s,
-		loading:    true,
-		api:        api.NewClient(),
-		containers: make(map[string]string),
+		activeTab:      tabDashboard,
+		spinner:        s,
+		loading:        true,
+		api:            api.NewClient(),
+		containers:     make(map[string]string),
+		wgPeerCount:    3,
+		wgSelectedPeer: 1,
 	}
 }
 
@@ -174,6 +189,7 @@ func (m Model) Init() tea.Cmd {
 		m.fetchClients(),
 		m.fetchDNSMode(),
 		m.fetchTorStatus(),
+		m.fetchWGStatus(),
 		tickCmd(),
 	)
 }
@@ -222,6 +238,20 @@ func (m Model) requestNewIdentity() tea.Cmd {
 	}
 }
 
+func (m Model) fetchWGStatus() tea.Cmd {
+	return func() tea.Msg {
+		status, err := m.api.GetWireGuardStatus()
+		return wgStatusMsg{status: status, err: err}
+	}
+}
+
+func (m Model) fetchWGQR(peerNum int) tea.Cmd {
+	return func() tea.Msg {
+		qr, err := m.api.GetWireGuardQR(peerNum)
+		return wgQRMsg{qr: qr, err: err}
+	}
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -230,24 +260,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case key.Matches(msg, keys.Tab):
-			m.activeTab = (m.activeTab + 1) % 5
+			m.activeTab = (m.activeTab + 1) % 6
 			m.selectedItem = 0
 
 		case key.Matches(msg, keys.ShiftTab):
-			m.activeTab = (m.activeTab + 4) % 5
+			m.activeTab = (m.activeTab + 5) % 6
 			m.selectedItem = 0
 
 		case key.Matches(msg, keys.Up):
-			if m.selectedItem > 0 {
+			if m.activeTab == tabWireGuard {
+				if m.wgSelectedPeer > 1 {
+					m.wgSelectedPeer--
+					m.wgQR = nil
+				}
+			} else if m.selectedItem > 0 {
 				m.selectedItem--
 			}
 
 		case key.Matches(msg, keys.Down):
-			m.selectedItem++
+			if m.activeTab == tabWireGuard {
+				if m.wgSelectedPeer < m.wgPeerCount {
+					m.wgSelectedPeer++
+					m.wgQR = nil
+				}
+			} else {
+				m.selectedItem++
+			}
 
 		case key.Matches(msg, keys.Refresh):
 			m.loading = true
-			return m, tea.Batch(m.fetchStats(), m.fetchClients(), m.fetchDNSMode(), m.fetchTorStatus())
+			return m, tea.Batch(m.fetchStats(), m.fetchClients(), m.fetchDNSMode(), m.fetchTorStatus(), m.fetchWGStatus())
 
 		case key.Matches(msg, keys.NewID):
 			if m.activeTab == tabTor && m.torStatus != nil && m.torStatus.Running {
@@ -262,6 +304,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.api.SetDNSMode(mode)
 					return m, m.fetchDNSMode()
 				}
+			}
+			if m.activeTab == tabWireGuard && m.wgStatus != nil && m.wgStatus.Running {
+				m.loading = true
+				return m, m.fetchWGQR(m.wgSelectedPeer)
 			}
 		}
 
@@ -310,6 +356,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastError = msg.err.Error()
 		}
 
+	case wgStatusMsg:
+		if msg.err == nil {
+			m.wgStatus = msg.status
+			if m.wgStatus != nil {
+				m.wgPeerCount = m.api.GetWireGuardPeerCount()
+			}
+		}
+
+	case wgQRMsg:
+		m.loading = false
+		if msg.err == nil {
+			m.wgQR = msg.qr
+			m.lastError = ""
+		} else {
+			m.lastError = msg.err.Error()
+		}
+
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -332,7 +395,7 @@ func (m Model) View() tea.View {
 	b.WriteString("\n\n")
 
 	// Tabs
-	tabs := []string{"Dashboard", "Network", "DNS", "Tor", "Containers"}
+	tabs := []string{"Dashboard", "Network", "DNS", "Tor", "WireGuard", "Containers"}
 	var tabRow strings.Builder
 	for i, t := range tabs {
 		if tab(i) == m.activeTab {
@@ -355,6 +418,8 @@ func (m Model) View() tea.View {
 		b.WriteString(m.renderDNS())
 	case tabTor:
 		b.WriteString(m.renderTor())
+	case tabWireGuard:
+		b.WriteString(m.renderWireGuard())
 	case tabContainers:
 		b.WriteString(m.renderContainers())
 	}
@@ -581,4 +646,80 @@ func (m Model) renderContainers() string {
 		width = 60
 	}
 	return boxStyle.Width(width).Render(content.String())
+}
+
+func (m Model) renderWireGuard() string {
+	var content strings.Builder
+	content.WriteString(statLabelStyle.Render("WIREGUARD VPN") + "\n\n")
+
+	if m.wgStatus == nil {
+		content.WriteString(dimStyle.Render("Loading WireGuard status..."))
+		return boxStyle.Width(70).Render(content.String())
+	}
+
+	if !m.wgStatus.Running {
+		content.WriteString(errorStyle.Render("● WireGuard not running\n\n"))
+		if m.wgStatus.Message != "" {
+			content.WriteString(dimStyle.Render(m.wgStatus.Message))
+		} else {
+			content.WriteString(dimStyle.Render("Start with: docker compose --profile vpn up -d"))
+		}
+		return boxStyle.Width(70).Render(content.String())
+	}
+
+	content.WriteString(fmt.Sprintf("%s %s\n",
+		statLabelStyle.Render("Status:"),
+		successStyle.Render("● Running")))
+	content.WriteString(fmt.Sprintf("%s %s\n",
+		statLabelStyle.Render("Port:"),
+		statValueStyle.Render("51820/udp")))
+	content.WriteString(fmt.Sprintf("%s %s\n\n",
+		statLabelStyle.Render("Subnet:"),
+		statValueStyle.Render("10.13.13.0/24")))
+
+	// Peer selection
+	content.WriteString(statLabelStyle.Render("SELECT PEER:") + "\n")
+	for i := 1; i <= m.wgPeerCount; i++ {
+		prefix := "  "
+		style := lipgloss.NewStyle()
+		if i == m.wgSelectedPeer {
+			prefix = "▶ "
+			style = selectedStyle
+		}
+		content.WriteString(style.Render(fmt.Sprintf("%speer%d", prefix, i)) + "\n")
+	}
+
+	content.WriteString("\n")
+
+	// Show QR code if loaded
+	if m.wgQR != nil && m.wgQR.Peer == m.wgSelectedPeer {
+		if m.wgQR.Error != "" {
+			content.WriteString(errorStyle.Render("Error: " + m.wgQR.Error) + "\n")
+		} else {
+			// Render QR code directly in terminal
+			if m.wgQR.QR != "" {
+				content.WriteString(statLabelStyle.Render("QR CODE (scan with WireGuard app):") + "\n\n")
+				qrArt := RenderQRToTerminal(m.wgQR.QR)
+				content.WriteString(qrArt)
+				content.WriteString("\n")
+			}
+
+			content.WriteString(statLabelStyle.Render("CONFIG:") + "\n")
+			// Show first few lines of config
+			lines := strings.Split(m.wgQR.Config, "\n")
+			for i, line := range lines {
+				if i >= 6 {
+					content.WriteString(dimStyle.Render("  ...") + "\n")
+					break
+				}
+				content.WriteString(dimStyle.Render("  "+line) + "\n")
+			}
+		}
+	} else if m.loading {
+		content.WriteString(m.spinner.View() + " Loading QR code...")
+	}
+
+	content.WriteString("\n" + helpStyle.Render("↑/↓: select peer • Enter: show QR code"))
+
+	return boxStyle.Width(70).Render(content.String())
 }

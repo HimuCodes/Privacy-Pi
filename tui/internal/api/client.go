@@ -343,3 +343,70 @@ func (c *Client) GetProxyStatus() (*models.ProxyStatus, error) {
 	json.NewDecoder(resp.Body).Decode(&result)
 	return &result, nil
 }
+
+// WireGuard control functions
+func (c *Client) GetWireGuardStatus() (*models.WireGuardStatus, error) {
+	// First check container status
+	cmd := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", "privacy-pi-wireguard")
+	out, err := cmd.Output()
+	if err != nil {
+		return &models.WireGuardStatus{
+			Running: false,
+			Message: "WireGuard container not found. Start with: docker compose --profile vpn up -d",
+		}, nil
+	}
+
+	running := strings.TrimSpace(string(out)) == "true"
+	status := &models.WireGuardStatus{Running: running}
+
+	if !running {
+		status.Message = "WireGuard container exists but not running"
+		return status, nil
+	}
+
+	// Get peer list from API
+	resp, err := c.httpClient.Get(BackendAPI + "/api/wireguard/peers")
+	if err != nil {
+		status.Message = "Could not fetch peers: " + err.Error()
+		return status, nil
+	}
+	defer resp.Body.Close()
+
+	var peersResp struct {
+		Peers []models.WireGuardPeer `json:"peers"`
+		Error string                 `json:"error"`
+	}
+	json.NewDecoder(resp.Body).Decode(&peersResp)
+	status.Peers = peersResp.Peers
+	if peersResp.Error != "" {
+		status.Message = peersResp.Error
+	}
+
+	return status, nil
+}
+
+func (c *Client) GetWireGuardQR(peerNum int) (*models.WireGuardQR, error) {
+	resp, err := c.httpClient.Get(fmt.Sprintf("%s/api/wireguard/qr/%d", BackendAPI, peerNum))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result models.WireGuardQR
+	json.NewDecoder(resp.Body).Decode(&result)
+	return &result, nil
+}
+
+func (c *Client) GetWireGuardPeerCount() int {
+	// Check how many peer configs exist
+	cmd := exec.Command("docker", "exec", "privacy-pi-wireguard", "sh", "-c", "ls -d /config/peer* 2>/dev/null | wc -l")
+	out, err := cmd.Output()
+	if err != nil {
+		return 3 // default
+	}
+	count, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	if count == 0 {
+		return 3
+	}
+	return count
+}

@@ -329,7 +329,7 @@ func testDNSModes() {
 			info("Available modes: " + strings.Join(modeList, ", "))
 		}
 	}
-	info(fmt.Sprintf("Test switch: curl -X POST %s/api/dns-mode/doh", BackendAPI))
+	info(fmt.Sprintf("Test switch: curl -X POST %s/api/dns-mode -H 'Content-Type: application/json' -d '{\"mode\":\"doh\"}'", BackendAPI))
 	fmt.Println()
 }
 
